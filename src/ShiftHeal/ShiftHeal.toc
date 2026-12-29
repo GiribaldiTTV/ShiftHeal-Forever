@@ -1,0 +1,23 @@
+## Interface: 16001
+## Title: ShiftHeal Forever
+## Notes: Choose your clicks, practice on sample bars and arrange party and raid frames for WoW Forever. Open with /shiftheal.
+## Author: Giribaldi_TTV
+## Version: 0.2.3
+## SavedVariablesPerCharacter: ShiftHealCharacterDB
+
+Core.lua
+Catalog.lua
+Cleanse.lua
+Auras.lua
+Signals.lua
+Vitals.lua
+Units.lua
+Widgets.lua
+Practice.lua
+Clicks.lua
+Layout.lua
+Tracking.lua
+DispelPanel.lua
+Settings.lua
+Ranks.lua
+Main.lua

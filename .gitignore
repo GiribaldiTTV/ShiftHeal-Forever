@@ -1,0 +1,30 @@
+# Local validation and builds
+/dist/
+/evidence/
+__pycache__/
+*.py[cod]
+*.zip
+*.sha256
+.venv/
+/verify-*/
+/tests/package fixture */
+node_modules/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Local configuration and secrets
+.env
+.env.*
+*.pem
+*.key
+.wrangler/
+
+# Never collect player data
+WTF/
+SavedVariables/
+Logs/
+Screenshots/

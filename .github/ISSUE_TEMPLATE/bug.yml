@@ -1,0 +1,48 @@
+name: Report a ShiftHeal Forever problem
+description: Help us reproduce a problem in WoW Forever.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Anyone can read this issue and its attachments.**
+        Remove character names, identifiers, chat, private links and account information.
+        Never attach your WTF folder or saved settings.
+  - type: input
+    id: addon
+    attributes:
+      label: Addon version or test tag
+      placeholder: v0.1.0-beta.1
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: WoW Forever client version or build
+  - type: dropdown
+    id: group
+    attributes:
+      label: Where did it happen?
+      options:
+        - Solo
+        - Party
+        - Raid
+        - During setup or login
+        - Unsure
+  - type: textarea
+    id: steps
+    attributes:
+      label: What were you doing?
+      description: Include whether combat had started. For a click issue, give the mouse button, modifier, spell and intended unit.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: Short error text with personal details removed
+      render: text

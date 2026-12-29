@@ -1,0 +1,19 @@
+{
+  "ShiftHeal/Auras.lua": "0ba4ac0f5c3c4d03a07a6521c4bd742ce78790063f763057814d7e501a96295e",
+  "ShiftHeal/Catalog.lua": "071ace8df960d81756f0c545f3dff699a5e9121c59b99c21f6f9d4dbc48c124d",
+  "ShiftHeal/Cleanse.lua": "3296b3c65f332e2e45798c6deb9c472d5260c13babd87bab11e7faf44bc27c66",
+  "ShiftHeal/Clicks.lua": "939ee40eec3db357d093a897a783e44a7158b2412dd860e56631b8ad604d9b5b",
+  "ShiftHeal/Core.lua": "5a392d6794c0e00db27cf8004fd7b3de5a8809487536cd449b7bcd6750ac2e26",
+  "ShiftHeal/DispelPanel.lua": "19b2ceadad9a7474526293022048ebf1df587499cb8584a6de76e80decc447a8",
+  "ShiftHeal/Layout.lua": "8ba4bd015dd6963444ae48218e48a63e8f2d9f0501cec281213e07035d7321f2",
+  "ShiftHeal/Main.lua": "ab089e2b445cbc3dc1f39ac742d2e89efcacaa2093f6437811f261e7a524bc61",
+  "ShiftHeal/Practice.lua": "30a25b0c17798e1e4f1bc70097e7a916c5b6c8db573d7355d45f46dc116b6350",
+  "ShiftHeal/Ranks.lua": "23a57f4f5c619704e1714b53db1999958097d2982868250a15dcf58ffa009798",
+  "ShiftHeal/Settings.lua": "e9acb13b0e9f5d13d770865ce05934222ea35b633bb84736c631f6d9b280c422",
+  "ShiftHeal/ShiftHeal.toc": "27b663d4a00a5adf7260f684f0d592b890933c50e8e59d5ab42165e5e03e4700",
+  "ShiftHeal/Signals.lua": "7d48857841dab6079806a11e23c2ef3530639a6074ca9d44d2d9f5a6711b83ca",
+  "ShiftHeal/Tracking.lua": "b786da4d18b4278ef772183e86e6507ea84e75e460dd3dc7a6f82897a2870762",
+  "ShiftHeal/Units.lua": "f6be0acce6d50af66c609b2bda14e87840fb33239a8caa59915829c4df34a274",
+  "ShiftHeal/Vitals.lua": "da3f558df67f6a01767175f2facaaa28892600518907e18c86a57a3e45c92702",
+  "ShiftHeal/Widgets.lua": "75f8cf915d15d6ea17688f2f8f6c792e1a99c2b1c01310dbe13d588a383cd0c8"
+}
