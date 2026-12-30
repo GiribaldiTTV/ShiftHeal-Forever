@@ -1,15 +1,15 @@
-## What did you change, and why?
+## What changed for players?
 
 Describe a single problem and what players should see after the change.
 
 ## How did you check it?
 
 - Offline checks and results
-- WoW Forever build, game checks and results
-- What you could not verify
+- WoW Forever client number and in-game results
+- What still needs checking
 
 ## Sources and privacy
 
-- [ ] I removed player information, account files and secrets.
-- [ ] I wrote this work or included the source and sharing terms for any outside material.
-- [ ] I identified any effect on combat, healing targets, saved settings, dependencies or publishing.
+- [ ] I removed player details, account files, access keys, sign-in information, nonpublic links and all other sensitive information.
+- [ ] I wrote this work or included each outside source and its sharing terms.
+- [ ] I described any effects on combat, healing targets, saved settings, required libraries or addons, and distribution.
