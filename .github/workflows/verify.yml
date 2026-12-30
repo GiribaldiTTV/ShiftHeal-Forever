@@ -5,11 +5,24 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      stage_playtest:
+        type: boolean
+        default: false
+    outputs:
+      archive:
+        value: ${{ jobs.verify.outputs.archive }}
+      digest:
+        value: ${{ jobs.verify.outputs.digest }}
 permissions:
   contents: read
 jobs:
   verify:
     name: Verify package
+    outputs:
+      archive: ${{ steps.gate.outputs.archive }}
+      digest: ${{ steps.gate.outputs.digest }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -34,4 +47,17 @@ jobs:
           python -B tools/preview_ui.py --compact --strict
           python -B tools/verify.py
       - name: Compare the engineering ZIP with two independent builds
-        run: python -B inspect_working.py
+        shell: bash
+        run: python -B inspect_working.py | tee "$RUNNER_TEMP/review.json"
+      - name: Require complete source reviews before sharing a playtest
+        if: inputs.stage_playtest
+        id: gate
+        run: python -I -B tools/release.py gate
+      - name: Hand the exact ZIP to the separate release job
+        if: inputs.stage_playtest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/*/${{ steps.gate.outputs.archive }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
