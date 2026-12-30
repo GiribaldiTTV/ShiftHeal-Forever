@@ -324,6 +324,12 @@ def release_snapshot(gh, candidate, record, *, draft):
     return {k: release[k] for k in ("name", "body", "prerelease")}, assets
 
 
+def require_unchanged(gh, candidate, record, snapshot, *, draft):
+    require(gh.read_tag(record["tag"]) == candidate.reservation(record["tag"]), "The reserved version changed.")
+    require(release_snapshot(gh, candidate, record, draft=draft) == snapshot,
+            "The release changed during verification. Check GitHub and CurseForge before continuing.")
+
+
 def check_release(gh, candidate, record, *, draft, receipt=None, allow_playtest_edits=False):
     """Compare the two stored assets by ID and content. Never extract or run either file."""
     tag = record["tag"]
@@ -342,15 +348,17 @@ def check_release(gh, candidate, record, *, draft, receipt=None, allow_playtest_
     if not draft:
         public = request("github.com", "GET", urlsplit(candidate.link(tag)).path, {}, binary=True)
         require(public == archive, "The public download does not match the reviewed ZIP.")
+        # Even an initially correct playtest can change while its files are being read.
+        require_unchanged(gh, candidate, record, (details, assets), draft=False)
     return archive, (details, assets)
 
 
-def update_release(gh, candidate, record, snapshot, changes, *, draft):
+def update_release(gh, candidate, record, snapshot, changes, *, draft, approved_test=None):
     # GitHub's update endpoint has no conditional write. Recheck immediately before each edit.
     gh.check_main(candidate.commit)
-    require(gh.read_tag(record["tag"]) == candidate.reservation(record["tag"]), "The reserved version changed.")
-    require(release_snapshot(gh, candidate, record, draft=draft) == snapshot,
-            "The release changed during verification. Check GitHub and CurseForge before continuing.")
+    if approved_test is not None:
+        require_unchanged(gh, candidate, *approved_test, draft=False)
+    require_unchanged(gh, candidate, record, snapshot, draft=draft)
     gh.api(f"/releases/{record['release']}", "PATCH", changes)
 
 
@@ -362,9 +370,9 @@ def approved_archive(gh, candidate, record):
     if changes:
         update_release(gh, candidate, record, snapshot, {**changes, "make_latest": "false"}, draft=False)
         # Strict readback, including the anonymous download. Never retry a failed repair.
-        archive, _ = check_release(gh, candidate, record, draft=False)
+        archive, snapshot = check_release(gh, candidate, record, draft=False)
         summary(f"Restored the verified playtest details for `{candidate.playtest}`.")
-    return archive
+    return archive, (record, snapshot)
 
 
 def prepare(gh, candidate, tag, archive):
@@ -388,15 +396,16 @@ def prepare(gh, candidate, tag, archive):
     return record, snapshot
 
 
-def publish(gh, candidate, record, receipt=None):
+def publish(gh, candidate, record, receipt=None, *, approved_test=None):
     tag = record["tag"]
     stable = tag == candidate.stable
-    require((stable and number(receipt)) or (not stable and receipt is None),
+    require((stable and number(receipt) and approved_test is not None)
+            or (not stable and receipt is None and approved_test is None),
             "Only a confirmed CurseForge submission can become Latest.")
     _, snapshot = check_release(gh, candidate, record, draft=True, receipt=receipt)
     update_release(gh, candidate, record, snapshot, {
         "draft": False, "prerelease": not stable, "make_latest": "true" if stable else "false",
-    }, draft=True)
+    }, draft=True, approved_test=approved_test)
     check_release(gh, candidate, record, draft=False, receipt=receipt)
     if stable:
         require(gh.api("/releases/latest")["id"] == record["release"],
@@ -507,15 +516,16 @@ def stable(gh, cf, commit, inputs):
                     "The saved receipt does not match the owner's confirmation.")
             saved_receipt = receipt
         _, snapshot = check_release(gh, candidate, record, draft=True, receipt=saved_receipt)
-        approved_archive(gh, candidate, test_record)
+        _, approved_test = approved_archive(gh, candidate, test_record)
     else:
         require(not separator, "Recovery requires a previously reserved release.")
-        data = approved_archive(gh, candidate, test_record)
+        data, approved_test = approved_archive(gh, candidate, test_record)
         cf.verify_game(candidate.game)
+        require_unchanged(gh, candidate, *approved_test, draft=False)
         record, snapshot = prepare(gh, candidate, tag, data)
         gh.check_main(commit)
-        require(release_snapshot(gh, candidate, record, draft=True) == snapshot,
-                "The draft changed. No file was sent to CurseForge.")
+        require_unchanged(gh, candidate, *approved_test, draft=False)
+        require_unchanged(gh, candidate, record, snapshot, draft=True)
         # Only the run that created the protected ref may send this request.
         try:
             receipt = cf.submit(candidate, data)
@@ -526,7 +536,7 @@ def stable(gh, cf, commit, inputs):
     if saved_receipt is None:
         update_release(gh, candidate, record, snapshot,
                        {"body": candidate.description(tag, receipt)["body"]}, draft=True)
-    publish(gh, candidate, record, receipt)
+    publish(gh, candidate, record, receipt, approved_test=approved_test)
     return candidate, receipt
 
 

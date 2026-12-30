@@ -399,10 +399,9 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue(self.remote.releases[2]["draft"])
         self.assertEqual(len(self.remote.submissions), 1)
 
-    def test_changed_release_during_download_stops_before_repair(self):
+    def test_edit_during_download_stops_even_when_initial_details_were_correct(self):
         _, code = self.create()
         tested = self.remote.releases[1]
-        tested["body"] = "earlier edit"
         api = self.gh.api
 
         def concurrent_edit(path, *args, **kwargs):
@@ -411,10 +410,65 @@ class ReleaseTests(unittest.TestCase):
                 tested["body"] = "newer edit"
             return result
 
-        with patch.object(self.gh, "api", concurrent_edit), self.assertRaisesRegex(ship.Stop, "during verification"):
+        for initial in (tested["body"], "earlier edit"):
+            tested["body"] = initial
+            with self.subTest(initial=initial), patch.object(self.gh, "api", concurrent_edit):
+                with self.assertRaisesRegex(ship.Stop, "during verification"):
+                    self.promote(code)
+                self.assertEqual(tested["body"], "newer edit")
+                self.assertFalse(self.remote.repairs or self.remote.submissions)
+                self.assertEqual(len(self.remote.tags), 1)
+
+    def test_edit_during_game_check_prevents_reservation(self):
+        _, code = self.create()
+        verify = self.cf.verify_game
+
+        def edit(game):
+            verify(game)
+            self.remote.releases[1]["name"] = "manual edit"
+
+        with patch.object(self.cf, "verify_game", edit), self.assertRaisesRegex(ship.Stop, "during verification"):
             self.promote(code)
-        self.assertEqual(tested["body"], "newer edit")
         self.assertFalse(self.remote.repairs or self.remote.submissions)
+        self.assertEqual(len(self.remote.tags), 1)
+
+    def test_edit_while_verifying_stable_draft_prevents_submission(self):
+        _, code = self.create()
+        api = self.gh.api
+
+        def edit(path, *args, **kwargs):
+            result = api(path, *args, **kwargs)
+            if path == "/releases/assets/503":
+                self.remote.releases[1]["prerelease"] = False
+            return result
+
+        with patch.object(self.gh, "api", edit), self.assertRaisesRegex(ship.Stop, "during verification"):
+            self.promote(code)
+        self.assertTrue(self.remote.releases[2]["draft"])
+        self.assertFalse(self.remote.repairs or self.remote.submissions)
+
+    def test_edit_to_playtest_after_submission_preserves_receipt_and_blocks_latest(self):
+        _, code = self.create()
+        api = self.gh.api
+
+        def edit(path, *args, **kwargs):
+            result = api(path, *args, **kwargs)
+            if path == "/releases/assets/503" and self.remote.submissions:
+                self.remote.releases[1]["body"] = "newer edit"
+            return result
+
+        with patch.object(self.gh, "api", edit), self.assertRaisesRegex(ship.Stop, "during verification"):
+            self.promote(code)
+        self.assertIsNone(self.remote.latest)
+        self.assertTrue(self.remote.releases[2]["draft"])
+        self.assertIn("123456", self.remote.releases[2]["body"])
+        self.assertEqual(self.remote.releases[1]["body"], "newer edit")
+        with self.assertRaises(ship.Stop):
+            self.promote(code)
+        with patch.object(ship, "summary"):
+            self.assertEqual(self.promote(code + "+verified-file-123456")[1], 123456)
+        self.assertEqual(self.remote.latest, 2)
+        self.assertEqual(len(self.remote.submissions), 1)
 
     def test_changed_draft_during_final_download_is_not_published(self):
         _, code = self.create()
