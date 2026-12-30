@@ -30,14 +30,14 @@ permissions:
 
 concurrency:
   group: shiftheal-public-releases
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   build:
     if: >-
       github.repository == 'GiribaldiTTV/ShiftHeal-Forever' &&
       github.repository_id == '1517077706' && github.repository_owner_id == '169467629' &&
-      github.actor_id == '169467629' && github.triggering_actor == 'GiribaldiTTV' &&
+      github.event.sender.type == 'User' && github.actor == github.triggering_actor &&
       github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1'
     uses: ./.github/workflows/verify.yml
     with:
@@ -65,5 +65,6 @@ jobs:
       - name: Publish the test ZIP and show the review code
         env:
           RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          CHECKS_TOKEN: ${{ github.token }}
           REVIEWED_DIGEST: ${{ needs.build.outputs.digest }}
         run: python3 -I -B tools/release.py playtest

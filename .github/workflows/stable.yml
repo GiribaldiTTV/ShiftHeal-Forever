@@ -18,7 +18,7 @@ permissions:
 
 concurrency:
   group: shiftheal-public-releases
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   promote:

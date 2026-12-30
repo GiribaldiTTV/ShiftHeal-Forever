@@ -23,7 +23,9 @@ INPUTS = {"version": "1.2.3", "game": "1.60.1", "channel": "Beta", "notes": "Eas
 class Services:
     """Persist remote records independently of the runner. A new dispatch reuses this state."""
     def __init__(self):
-        self.owner = {"id": ship.OWNER_ID}
+        self.owner = {"id": ship.OWNER_ID, "login": ship.OWNER, "type": "User"}
+        self.maintainer = {"id": 42, "login": "test-maintainer", "type": "User"}
+        self.access = {"permission": "write", "user": self.maintainer}
         self.repo = {"id": ship.REPO_ID, "owner": self.owner, "visibility": "public",
                      "full_name": ship.REPO, "default_branch": "main"}
         self.run = {"id": 25, "head_sha": COMMIT, "status": "completed", "conclusion": "success",
@@ -33,7 +35,7 @@ class Services:
         self.game = {"name": "1.60.1", "gameVersionTypeID": 88568, "id": 17053}
         self.versions = [self.game]
         self.tags, self.objects, self.releases, self.files = {}, {}, {}, {}
-        self.requests, self.submissions = [], []
+        self.requests, self.submissions, self.repairs = [], [], []
         self.tip = COMMIT
         self.latest = None
         self.lose_receipt = self.lose_publish = self.bad_public = False
@@ -63,7 +65,8 @@ class Services:
                         if path == f"/{ship.REPO}/releases/download/{r['tag_name']}/{asset['name']}":
                             return b"wrong" if self.bad_public else self.files[asset["id"]]
             raise AssertionError("Missing public download")
-        assert headers["Authorization"] == ("Bearer reader" if "/actions/runs/" in path else "Bearer publisher")
+        read_only = "/actions/runs/" in path or "/collaborators/" in path
+        assert headers["Authorization"] == ("Bearer reader" if read_only else "Bearer publisher")
         assert "X-Api-Token" not in headers
         if path == "/user":
             return self.owner
@@ -92,6 +95,8 @@ class Services:
                 return self.objects[route.split("/")[-1]]
             if route == "/actions/runs/25":
                 return self.run
+            if route == "/collaborators/test-maintainer/permission":
+                return self.access
             if route.startswith(("/tags?", "/releases?")):
                 collection, query = route.split("?", 1)
                 params = parse_qs(query, strict_parsing=True)
@@ -103,7 +108,10 @@ class Services:
                 return rows[(page - 1) * size:page * size]
             if route.startswith("/releases/tags/"):
                 tag = route.split("/")[-1]
-                return next(r for r in self.releases.values() if not r["draft"] and r["tag_name"] == tag)
+                for r in self.releases.values():
+                    if not r["draft"] and r["tag_name"] == tag:
+                        return r
+                raise ship.Stop("Missing release")
             if route == "/releases/latest":
                 return self.releases[self.latest]
             if route.startswith("/releases/assets/"):
@@ -133,7 +141,12 @@ class Services:
             return self.tags[name]
         if method == "PATCH" and route.startswith("/releases/"):
             r = self.releases[int(route.split("/")[-1])]
-            assert r["draft"]
+            if not r["draft"]:
+                assert set(payload) <= {"name", "body", "prerelease", "make_latest"}
+                assert payload["make_latest"] == "false" and re.fullmatch(ship.PLAYTEST, r["tag_name"])
+                self.repairs.append((r["id"], payload))
+                if self.latest == r["id"]:
+                    self.latest = None
             if payload.get("draft") is False:
                 assert r["tag_name"] in self.tags and len(r["assets"]) == 2
                 if payload["make_latest"] == "true":
@@ -257,11 +270,16 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("123456", self.remote.releases[2]["body"])
         self.assertIsNone(self.remote.latest)
         self.remote.lose_publish = False
+        self.remote.releases[1].update(prerelease=False, body="edited during recovery")
         with self.assertRaises(ship.Stop):
             self.promote(code)
         with self.assertRaises(ship.Stop):
             self.promote(code + "+verified-file-765432")
-        self.assertEqual(self.promote(code + "+verified-file-123456")[1], 123456)
+        self.assertEqual(self.remote.repairs, [])
+        with patch.object(ship, "summary"):
+            self.assertEqual(self.promote(code + "+verified-file-123456")[1], 123456)
+        self.assertTrue(self.remote.releases[1]["prerelease"])
+        self.assertEqual(len(self.remote.repairs), 1)
         self.assertEqual(len(self.remote.submissions), 1)
         self.assertEqual(self.remote.latest, 2)
 
@@ -290,14 +308,139 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(self.remote.submissions)
         self.assertIsNone(self.remote.latest)
 
+    def test_restore_only_verified_details_before_the_single_submission(self):
+        candidate, code = self.create(notes="Original notes & details.")
+        tested = self.remote.releases[1]
+        tested.update(name="manual", body="different notes", prerelease=False)
+        self.remote.latest = 1
+        assets = [a["id"] for a in tested["assets"]]
+        with patch.object(ship, "summary") as report:
+            self.assertEqual(self.promote(code), (candidate, 123456))
+        report.assert_called_once()
+        original = candidate.description(candidate.playtest)
+        self.assertEqual(self.remote.repairs, [(1, {**original, "make_latest": "false"})])
+        self.assertEqual([a["id"] for a in tested["assets"]], assets)
+        self.assertEqual({k: tested[k] for k in original}, original)
+        self.assertEqual(self.remote.latest, 2)
+        self.assertEqual(len(self.remote.submissions), 1)
+        metadata, _, data = self.remote.submissions[0]
+        self.assertEqual((metadata["changelog"], data), (candidate.notes, FILE))
+        self.assertIn("Original notes &amp; details.", self.remote.releases[2]["body"])
+
+    def test_untrusted_or_outdated_playtest_is_never_repaired(self):
+        _, code = self.create()
+        tested = self.remote.releases[1]
+        tested.update(name="manual", body="edited")
+        with self.assertRaises(ship.Stop):
+            self.promote(code, "false")
+        with self.assertRaises(ship.Stop):
+            self.promote(code + "+verified-file-123456")
+        with patch.dict(self.remote.files, {500: b"wrong"}), self.assertRaises(ship.Stop):
+            self.promote(code)
+        with patch.object(self.remote, "bad_public", True), self.assertRaises(ship.Stop):
+            self.promote(code)
+        with patch.dict(self.remote.run, conclusion="failure"), self.assertRaises(ship.Stop):
+            self.promote(code)
+        self.create(channel="RC")
+        with self.assertRaisesRegex(ship.Stop, "newest"):
+            self.promote(code)
+        self.assertFalse(self.remote.repairs or self.remote.submissions)
+        self.assertEqual((tested["name"], tested["body"]), ("manual", "edited"))
+
+    def test_manual_conflict_or_deleted_release_stops_before_any_write(self):
+        candidate, code = self.create()
+        tested = self.remote.releases[1]
+        tested["body"] = "edited"
+        self.remote.requests.clear()
+        for tag, draft in ((candidate.stable, True), (candidate.stable, False),
+                           (candidate.playtest, True), ("v2.0.0", False)):
+            manual = {"id": 2, "tag_name": tag, "draft": draft, "author": self.remote.maintainer}
+            with self.subTest(tag, draft=draft), patch.dict(self.remote.releases, {2: manual}):
+                with self.assertRaises(ship.Stop):
+                    self.promote(code)
+        del self.remote.releases[1]
+        with self.assertRaises(ship.Stop):
+            self.promote(code)
+        self.assertTrue(all(method == "GET" for _, method, _ in self.remote.requests))
+        self.assertEqual(tested["body"], "edited")
+
+    def test_failed_repair_readback_blocks_submission_and_is_not_retried(self):
+        _, code = self.create(channel="RC")
+        self.remote.releases[1]["name"] = "manual"
+        api = self.gh.api
+
+        def change_again(path, method="GET", *args, **kwargs):
+            result = api(path, method, *args, **kwargs)
+            if method == "PATCH":
+                self.remote.releases[1]["name"] = "changed again"
+            return result
+
+        with patch.object(self.gh, "api", change_again), self.assertRaises(ship.Stop):
+            self.promote(code)
+        self.assertEqual(len(self.remote.repairs), 1)
+        self.assertFalse(self.remote.submissions)
+        self.assertEqual(len(self.remote.tags), 1)
+
+    def test_manual_edit_during_upload_is_preserved_and_blocks_resubmission(self):
+        _, code = self.create()
+        submit = self.cf.submit
+
+        def edit_draft(candidate, data):
+            result = submit(candidate, data)
+            self.remote.releases[2]["body"] = "manual draft"
+            return result
+
+        with patch.object(self.cf, "submit", edit_draft), self.assertRaises(ship.Stop):
+            self.promote(code)
+        for suffix in ("", "+verified-file-123456"):
+            with self.assertRaises(ship.Stop):
+                self.promote(code + suffix)
+        self.assertEqual(self.remote.releases[2]["body"], "manual draft")
+        self.assertTrue(self.remote.releases[2]["draft"])
+        self.assertEqual(len(self.remote.submissions), 1)
+
+    def test_changed_release_during_download_stops_before_repair(self):
+        _, code = self.create()
+        tested = self.remote.releases[1]
+        tested["body"] = "earlier edit"
+        api = self.gh.api
+
+        def concurrent_edit(path, *args, **kwargs):
+            result = api(path, *args, **kwargs)
+            if path == "/releases/assets/501":
+                tested["body"] = "newer edit"
+            return result
+
+        with patch.object(self.gh, "api", concurrent_edit), self.assertRaisesRegex(ship.Stop, "during verification"):
+            self.promote(code)
+        self.assertEqual(tested["body"], "newer edit")
+        self.assertFalse(self.remote.repairs or self.remote.submissions)
+
+    def test_changed_draft_during_final_download_is_not_published(self):
+        _, code = self.create()
+        api = self.gh.api
+
+        def concurrent_edit(path, *args, **kwargs):
+            result = api(path, *args, **kwargs)
+            if path == "/releases/assets/503" and self.remote.submissions:
+                self.remote.releases[2]["name"] = "hold this release"
+            return result
+
+        with patch.object(self.gh, "api", concurrent_edit), self.assertRaisesRegex(ship.Stop, "during verification"):
+            self.promote(code)
+        self.assertTrue(self.remote.releases[2]["draft"])
+        self.assertEqual(self.remote.releases[2]["name"], "hold this release")
+        self.assertEqual(len(self.remote.submissions), 1)
+        self.assertIsNone(self.remote.latest)
+
     def test_refuse_stale_or_edited_playtest_before_submission(self):
         _, code = self.create()
         with self.assertRaises(ship.Stop):
             self.promote(code + "0")
         original = self.remote.releases[1]
         for key, data, change in (
-            ("notes", original, {"body": "changed"}),
-            ("title", original, {"name": "changed"}),
+            ("author", original, {"author": self.remote.maintainer}),
+            ("uploader", original["assets"][0], {"uploader": self.remote.maintainer}),
             ("release ID", original, {"id": 111}),
             ("asset ID", original["assets"][0], {"id": 600}),
             ("readback", self.remote.files, {500: b"changed"}),
@@ -344,6 +487,22 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(len(self.remote.releases), 1)
 
     def test_cli_summary_code_is_usable_for_promotion(self):
+        self.exercise_dispatch(self.remote.owner)
+
+    def test_maintainer_can_publish_a_test_but_only_owner_can_promote(self):
+        self.exercise_dispatch(self.remote.maintainer)
+
+    def test_playtest_requires_current_write_permission_and_matching_user(self):
+        writer = self.remote.maintainer
+        for denial in ({"permission": "read"}, {"user": None}, {"user": dict(writer, id=43)},
+                       {"user": dict(writer, type="Bot")}, {"user": dict(writer, login="other")}):
+            with self.subTest(denial), patch.dict(self.remote.access, denial), self.assertRaises(ship.Stop):
+                self.gh.check_playtester(writer["login"], writer["id"])
+        with self.assertRaises(ship.Stop):
+            self.gh.check_playtester(writer["login"], ship.OWNER_ID)
+        self.assertEqual(self.remote.tags, {})
+
+    def exercise_dispatch(self, requester):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             event = root / "dispatch.json"
@@ -353,33 +512,50 @@ class ReleaseTests(unittest.TestCase):
             (install / "ShiftHeal-1.2.3.zip").write_bytes(FILE)
             env = {
                 "GITHUB_REPOSITORY": ship.REPO, "GITHUB_REPOSITORY_ID": str(ship.REPO_ID),
-                "GITHUB_REPOSITORY_OWNER_ID": str(ship.OWNER_ID), "GITHUB_ACTOR_ID": str(ship.OWNER_ID),
-                "GITHUB_ACTOR": ship.OWNER, "GITHUB_TRIGGERING_ACTOR": ship.OWNER,
+                "GITHUB_REPOSITORY_OWNER_ID": str(ship.OWNER_ID), "GITHUB_ACTOR_ID": str(requester["id"]),
+                "GITHUB_ACTOR": requester["login"], "GITHUB_TRIGGERING_ACTOR": requester["login"],
                 "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_NAME": "workflow_dispatch",
                 "GITHUB_REF": "refs/heads/main", "GITHUB_REF_PROTECTED": "true",
                 "GITHUB_SHA": COMMIT, "GITHUB_WORKFLOW_SHA": COMMIT, "GITHUB_RUN_ID": "25",
                 "GITHUB_WORKFLOW_REF": f"{ship.REPO}/.github/workflows/playtest.yml@refs/heads/main",
                 "GITHUB_STEP_SUMMARY": str(summary), "GITHUB_EVENT_PATH": str(event),
-                "RELEASE_TOKEN": "publisher", "REVIEWED_DIGEST": ship.digest(FILE), "RUNNER_TEMP": tmp,
+                "RELEASE_TOKEN": "publisher", "CHECKS_TOKEN": "reader",
+                "REVIEWED_DIGEST": ship.digest(FILE), "RUNNER_TEMP": tmp,
             }
-            for key in ("GITHUB_ACTOR", "GITHUB_TRIGGERING_ACTOR", "GITHUB_RUN_ATTEMPT",
+            for key in ("GITHUB_ACTOR", "GITHUB_ACTOR_ID", "GITHUB_TRIGGERING_ACTOR", "GITHUB_RUN_ATTEMPT",
                         "GITHUB_REF", "GITHUB_REF_PROTECTED", "GITHUB_WORKFLOW_REF",
                         "GITHUB_WORKFLOW_SHA", "GITHUB_REPOSITORY_ID", "GITHUB_EVENT_NAME"):
                 with self.subTest(key), self.assertRaises(ship.Stop):
-                    ship.owner_dispatch(dict(env, **{key: "wrong"}), "playtest")
+                    ship.dispatch_commit(dict(env, **{key: "wrong"}), "playtest")
             event.write_bytes(ship.encode({"inputs": INPUTS}))
+            if requester == self.remote.maintainer:
+                with patch.dict(os.environ, env, clear=True), patch.dict(self.remote.access, permission="read"):
+                    with self.assertRaisesRegex(ship.Stop, "write"):
+                        ship.main("playtest")
+                self.assertEqual(self.remote.tags, {})
             with patch.dict(os.environ, env, clear=True):
                 ship.main("playtest")
+            self.remote.run.update(actor=requester, triggering_actor=requester)
             guide = summary.read_text(encoding="utf-8")
             self.assertIn("releases/download/v1.2.3-beta.1/ShiftHeal-1.2.3.zip", guide)
+            self.assertIn(INPUTS["notes"], guide)
             code = re.search(r"v1\.2\.3-beta\.1@[a-f0-9]{24}", guide)[0]
             event.write_bytes(ship.encode({"inputs": {"code": code, "approve": "true"}}))
             env.update(GITHUB_WORKFLOW_REF=f"{ship.REPO}/.github/workflows/stable.yml@refs/heads/main",
-                       CHECKS_TOKEN="reader", CURSEFORGE_TOKEN="example-curse")
+                       CURSEFORGE_TOKEN="example-curse")
             self.remote.run["path"] += "@main"
+            if requester == self.remote.maintainer:
+                with patch.dict(os.environ, env, clear=True), self.assertRaisesRegex(ship.Stop, "owner"):
+                    ship.main("stable")
+                env.update(GITHUB_ACTOR=ship.OWNER, GITHUB_TRIGGERING_ACTOR=ship.OWNER,
+                           GITHUB_ACTOR_ID=str(ship.OWNER_ID))
+                with patch.dict(self.remote.access, permission="read"), self.assertRaisesRegex(ship.Stop, "write"):
+                    self.promote(code)
+            self.assertFalse(any(host == "wow.curseforge.com" for host, _, _ in self.remote.requests))
             with patch.dict(os.environ, env, clear=True), redirect_stdout(StringIO()):
                 ship.main("stable")
             self.assertIn("123456", summary.read_text(encoding="utf-8"))
+            self.assertEqual(len(self.remote.submissions), 1)
 
     def test_review_gate_rejects_pending_files_and_wrong_zip(self):
         with TemporaryDirectory() as tmp:

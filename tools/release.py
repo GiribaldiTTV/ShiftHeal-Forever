@@ -1,4 +1,4 @@
-"""Owner-dispatched releases. The publisher reads data only and never executes the ZIP."""
+"""Maintainer playtests and owner-approved releases. Never execute the ZIP."""
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -75,12 +75,13 @@ def reviewed_package(report, root):
     return name, checksum
 
 
-def owner_dispatch(env, task):
+def dispatch_commit(env, task):
+    actor = env.get("GITHUB_ACTOR")
     require(env.get("GITHUB_REPOSITORY") == REPO
             and env.get("GITHUB_REPOSITORY_ID") == str(REPO_ID)
             and env.get("GITHUB_REPOSITORY_OWNER_ID") == str(OWNER_ID)
-            and env.get("GITHUB_ACTOR_ID") == str(OWNER_ID)
-            and env.get("GITHUB_ACTOR") == env.get("GITHUB_TRIGGERING_ACTOR") == OWNER
+            and actor and actor == env.get("GITHUB_TRIGGERING_ACTOR")
+            and re.fullmatch("[1-9][0-9]*", env.get("GITHUB_ACTOR_ID", ""))
             and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
             and env.get("GITHUB_RUN_ATTEMPT") == "1"
             and env.get("GITHUB_REF") == "refs/heads/main"
@@ -88,7 +89,10 @@ def owner_dispatch(env, task):
             and env.get("GITHUB_WORKFLOW_REF") == f"{REPO}/.github/workflows/{task}.yml@refs/heads/main"
             and re.fullmatch("[a-f0-9]{40}", env.get("GITHUB_SHA", ""))
             and env.get("GITHUB_WORKFLOW_SHA") == env["GITHUB_SHA"],
-            "Use a new owner dispatch on protected main.")
+            "Use Run workflow on protected main. Re-running jobs cannot publish.")
+    if task != "playtest":
+        require(actor == OWNER and env["GITHUB_ACTOR_ID"] == str(OWNER_ID),
+                "Only the repository owner can approve a stable release.")
     return env["GITHUB_SHA"]
 
 
@@ -157,6 +161,19 @@ class GitHub:
                 "Wrong repository or publishing account.")
         require(self.api("/git/ref/heads/main")["object"]["sha"] == commit,
                 "Main changed. Review the new commit before proceeding.")
+
+    def check_playtester(self, login, user_id):
+        """Check the human who requested this test separately from the publishing account."""
+        require(number(user_id) and re.fullmatch("[A-Za-z0-9-]{1,39}", login),
+                "Expected a GitHub user to request this playtest.")
+        if user_id == OWNER_ID:
+            require(login == OWNER, "Check the repository owner.")
+            return
+        access = self.api(f"/collaborators/{login}/permission", checks=True)
+        user = access.get("user") or {}
+        require(access.get("permission") in ("admin", "write") and user.get("type") == "User"
+                and user.get("id") == user_id and user.get("login") == login,
+                "The playtest requester must still have write access to this repository.")
 
     def read_tag(self, tag):
         ref = self.api(f"/git/ref/tags/{tag}")
@@ -292,23 +309,32 @@ class Candidate:
         return {**self.reservation(tag), "release": release["id"], "assets": ids}
 
 
-def check_release(gh, candidate, record, *, draft, receipt=None):
-    """Compare the two stored assets by ID and content. Never extract or run either file."""
+def release_snapshot(gh, candidate, record, *, draft):
+    """Capture the parts that must stay fixed while downloading, ignoring download counters."""
     tag = record["tag"]
     release = gh.api(f"/releases/{record['release']}")
-    expected = candidate.description(tag, receipt)
     require(release["draft"] is draft and release["tag_name"] == tag
             and release["author"]["id"] == OWNER_ID
-            and all(release[k] == v for k, v in expected.items())
             and candidate.record(tag, release) == record, "The release or its attachments changed.")
-    files = {}
+    assets = {}
     for asset in release["assets"]:
-        name = asset["name"]
         require(asset["state"] == "uploaded" and asset["uploader"]["id"] == OWNER_ID
                 and 0 < asset["size"] <= MAX_ZIP, "Check the asset owner and upload state.")
-        data = gh.api(f"/releases/assets/{asset['id']}", binary=True)
-        require(len(data) == asset["size"] and asset["digest"] == "sha256:" + digest(data),
-                "GitHub asset digest or size changed.")
+        assets[asset["name"]] = (asset["id"], asset["size"], asset["digest"])
+    return {k: release[k] for k in ("name", "body", "prerelease")}, assets
+
+
+def check_release(gh, candidate, record, *, draft, receipt=None, allow_playtest_edits=False):
+    """Compare the two stored assets by ID and content. Never extract or run either file."""
+    tag = record["tag"]
+    details, assets = release_snapshot(gh, candidate, record, draft=draft)
+    require(details == candidate.description(tag, receipt)
+            or (allow_playtest_edits and not draft and tag == candidate.playtest),
+            "The release details changed. Inspect the release before continuing.")
+    files = {}
+    for name, (asset_id, size, checksum) in assets.items():
+        data = gh.api(f"/releases/assets/{asset_id}", binary=True)
+        require(len(data) == size and checksum == "sha256:" + digest(data), "GitHub asset digest or size changed.")
         files[name] = data
     archive = files[candidate.archive]
     require(digest(archive) == candidate.checksum and files[candidate.sidecar] == candidate.checksum_file,
@@ -316,6 +342,28 @@ def check_release(gh, candidate, record, *, draft, receipt=None):
     if not draft:
         public = request("github.com", "GET", urlsplit(candidate.link(tag)).path, {}, binary=True)
         require(public == archive, "The public download does not match the reviewed ZIP.")
+    return archive, (details, assets)
+
+
+def update_release(gh, candidate, record, snapshot, changes, *, draft):
+    # GitHub's update endpoint has no conditional write. Recheck immediately before each edit.
+    gh.check_main(candidate.commit)
+    require(gh.read_tag(record["tag"]) == candidate.reservation(record["tag"]), "The reserved version changed.")
+    require(release_snapshot(gh, candidate, record, draft=draft) == snapshot,
+            "The release changed during verification. Check GitHub and CurseForge before continuing.")
+    gh.api(f"/releases/{record['release']}", "PATCH", changes)
+
+
+def approved_archive(gh, candidate, record):
+    """Only an approved playtest can have its display details restored."""
+    archive, snapshot = check_release(gh, candidate, record, draft=False, allow_playtest_edits=True)
+    expected = candidate.description(candidate.playtest)
+    changes = {k: v for k, v in expected.items() if snapshot[0][k] != v}
+    if changes:
+        update_release(gh, candidate, record, snapshot, {**changes, "make_latest": "false"}, draft=False)
+        # Strict readback, including the anonymous download. Never retry a failed repair.
+        archive, _ = check_release(gh, candidate, record, draft=False)
+        summary(f"Restored the verified playtest details for `{candidate.playtest}`.")
     return archive
 
 
@@ -335,9 +383,9 @@ def prepare(gh, candidate, tag, archive):
     for name, data in ((candidate.archive, archive), (candidate.sidecar, candidate.checksum_file)):
         gh.upload(rid, name, data)
     record = candidate.record(tag, gh.api(f"/releases/{rid}"))
-    check_release(gh, candidate, record, draft=True)
+    _, snapshot = check_release(gh, candidate, record, draft=True)
     require(gh.read_tag(tag) == candidate.reservation(tag), "Check the reservation before continuing.")
-    return record
+    return record, snapshot
 
 
 def publish(gh, candidate, record, receipt=None):
@@ -345,38 +393,42 @@ def publish(gh, candidate, record, receipt=None):
     stable = tag == candidate.stable
     require((stable and number(receipt)) or (not stable and receipt is None),
             "Only a confirmed CurseForge submission can become Latest.")
-    require(gh.read_tag(tag) == candidate.reservation(tag), "The reserved version changed.")
-    check_release(gh, candidate, record, draft=True, receipt=receipt)
-    gh.check_main(candidate.commit)
-    gh.api(f"/releases/{record['release']}", "PATCH",
-           {"draft": False, "prerelease": not stable, "make_latest": "true" if stable else "false"})
+    _, snapshot = check_release(gh, candidate, record, draft=True, receipt=receipt)
+    update_release(gh, candidate, record, snapshot, {
+        "draft": False, "prerelease": not stable, "make_latest": "true" if stable else "false",
+    }, draft=True)
     check_release(gh, candidate, record, draft=False, receipt=receipt)
     if stable:
         require(gh.api("/releases/latest")["id"] == record["release"],
                 "Verify GitHub Latest. Do not submit to CurseForge again.")
 
 
-def history(gh, version, *, promotion=False):
+def history(gh, version, *, reviewed_tag=None):
     """Check every page, including draft releases and reserved tags without published releases."""
     current = version_key(version)
     stable = "v" + version
     tags = {t["name"] for t in gh.all("/tags")}
-    releases = {r["tag_name"]: r for r in gh.all("/releases")}
-    for name, release in releases.items():
+    releases = {}
+    for release in gh.all("/releases"):
+        name = release["tag_name"]
+        require(name not in releases, "Multiple releases use the same tag. Check GitHub drafts.")
+        releases[name] = release
         if release["draft"] and re.fullmatch(rf"v{VERSION}", name):
-            require(promotion and name == stable, "Reconcile the previous stable draft first.")
+            require(reviewed_tag and name == stable, "Reconcile the previous stable draft first.")
     tests = []
     for name in tags | releases.keys():
         if re.fullmatch(rf"v{VERSION}", name):
-            if promotion and name == stable:
+            if reviewed_tag and name == stable:
                 continue
             require(current > version_key(name[1:]), "A stable version at least this new exists.")
             require(name in releases and not releases[name]["draft"],
                     "An earlier stable reservation needs inspection.")
         match = re.fullmatch(PLAYTEST, name)
         if match and match[1] == version:
-            require(name in tags and name in releases and not releases[name]["draft"]
-                    and releases[name]["prerelease"], "Check the unfinished playtest first.")
+            require(name in tags and name in releases and not releases[name]["draft"],
+                    "A playtest is missing or unfinished. Check its tag and release on GitHub.")
+            require(releases[name]["prerelease"] or name == reviewed_tag,
+                    "A different playtest is marked stable. Check its release on GitHub.")
             tests.append((match[2], int(match[3]), name))
     return sorted(tests), stable in tags, releases.get(stable)
 
@@ -399,7 +451,7 @@ def playtest(gh, commit, run, inputs, data, checksum):
     sequence = 1 + max((n for kind, n, _ in tests if kind == channel), default=0)
     tag = f"v{version}-{channel}.{sequence}"
     candidate = Candidate(tag, commit, run, checksum, inputs["game"], inputs["notes"].strip())
-    record = prepare(gh, candidate, tag, data)
+    record, _ = prepare(gh, candidate, tag, data)
     publish(gh, candidate, record)
     return candidate, review_code(record)
 
@@ -410,20 +462,23 @@ def confirmed_playtest(gh, commit, code):
             "Copy the entire review code from Create playtest.")
     reservation = gh.read_tag(tag)
     candidate = Candidate(**reservation["candidate"])
-    require(candidate.playtest == tag and candidate.commit == commit
-            and reservation == candidate.reservation(tag), "The playtest record or revision changed.")
+    require(candidate.playtest == tag and reservation == candidate.reservation(tag),
+            "The playtest record changed.")
+    require(candidate.commit == commit, "Main changed. Test a new addon version before approval.")
     record = candidate.record(tag, gh.api(f"/releases/tags/{tag}"))
     require(review_code(record) == code, "The code or playtest attachments changed.")
     run = gh.api(f"/actions/runs/{candidate.run}", checks=True)
+    actor = run["actor"]
     require(run["id"] == candidate.run and run["repository"]["id"] == REPO_ID
-            and run["actor"]["id"] == run["triggering_actor"]["id"] == OWNER_ID
+            and actor["id"] == run["triggering_actor"]["id"] and actor["type"] == "User"
             and run["event"] == "workflow_dispatch" and run["run_attempt"] == 1
             and run["head_branch"] == "main" and run["head_sha"] == commit
             and run["path"] in (".github/workflows/playtest.yml", ".github/workflows/playtest.yml@main",
                                 ".github/workflows/playtest.yml@refs/heads/main")
             and run["status"] == "completed" and run["conclusion"] == "success",
             "The original playtest workflow did not pass on this revision.")
-    return candidate, check_release(gh, candidate, record, draft=False)
+    gh.check_playtester(actor["login"], actor["id"])
+    return candidate, record
 
 
 def stable(gh, cf, commit, inputs):
@@ -431,13 +486,15 @@ def stable(gh, cf, commit, inputs):
             "Confirm the in-game test and both destinations.")
     gh.check_main(commit)
     code, separator, recovery = inputs["code"].strip().partition("+verified-file-")
-    candidate, data = confirmed_playtest(gh, commit, code)
+    candidate, test_record = confirmed_playtest(gh, commit, code)
     tag = candidate.stable
-    tests, reserved, draft = history(gh, candidate.version, promotion=True)
+    tests, reserved, draft = history(gh, candidate.version, reviewed_tag=candidate.playtest)
     require(tests and tests[-1][2] == candidate.playtest, "Review the newest playtest of this version.")
+    saved_receipt = None
     if reserved or draft:
         # Never infer that a missing response means the upload failed.
-        require(reserved and draft and draft["draft"], "This version is already released or reserved.")
+        require(reserved and draft and draft["draft"],
+                "This version already has a release, draft or tag. Check GitHub and CurseForge first.")
         require(gh.read_tag(tag) == candidate.reservation(tag),
                 "The reservation belongs to another build.")
         require(separator and re.fullmatch("[1-9][0-9]{0,17}", recovery),
@@ -445,18 +502,20 @@ def stable(gh, cf, commit, inputs):
         # Recovery requires a new owner confirmation of the exact file ID, independent of the draft.
         receipt = int(recovery)
         record = candidate.record(tag, draft)
-        if draft["body"] == candidate.description(tag)["body"]:
-            check_release(gh, candidate, record, draft=True)
-            gh.api(f"/releases/{record['release']}", "PATCH",
-                   {"body": candidate.description(tag, receipt)["body"]})
-        else:
+        if draft["body"] != candidate.description(tag)["body"]:
             require(draft["body"] == candidate.description(tag, receipt)["body"],
                     "The saved receipt does not match the owner's confirmation.")
+            saved_receipt = receipt
+        _, snapshot = check_release(gh, candidate, record, draft=True, receipt=saved_receipt)
+        approved_archive(gh, candidate, test_record)
     else:
         require(not separator, "Recovery requires a previously reserved release.")
+        data = approved_archive(gh, candidate, test_record)
         cf.verify_game(candidate.game)
-        record = prepare(gh, candidate, tag, data)
+        record, snapshot = prepare(gh, candidate, tag, data)
         gh.check_main(commit)
+        require(release_snapshot(gh, candidate, record, draft=True) == snapshot,
+                "The draft changed. No file was sent to CurseForge.")
         # Only the run that created the protected ref may send this request.
         try:
             receipt = cf.submit(candidate, data)
@@ -464,13 +523,17 @@ def stable(gh, cf, commit, inputs):
             raise Stop("Upload outcome unknown. Check the CurseForge file list. Do not resubmit.") from None
         require(number(receipt), "Missing file ID. Check the CurseForge file list.")
         print(f"CurseForge file ID {receipt}. Submitted for review. Do not upload twice.", flush=True)
-        gh.api(f"/releases/{record['release']}", "PATCH",
-               {"body": candidate.description(tag, receipt)["body"]})
+    if saved_receipt is None:
+        update_release(gh, candidate, record, snapshot,
+                       {"body": candidate.description(tag, receipt)["body"]}, draft=True)
     publish(gh, candidate, record, receipt)
     return candidate, receipt
 
 
 def summary(text):
+    if "GITHUB_STEP_SUMMARY" not in os.environ:
+        print(text)
+        return
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as stream:
         print(text, file=stream)
 
@@ -485,7 +548,7 @@ def main(task):
             print(f"archive={name}\ndigest={checksum}", file=stream)
         return
     require(task in ("playtest", "stable"), "Unknown task.")
-    commit = owner_dispatch(env, task)
+    commit = dispatch_commit(env, task)
     inputs = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_bytes())["inputs"]
     gh = GitHub(env.get("RELEASE_TOKEN"), env.get("CHECKS_TOKEN"))
     if task == "playtest":
@@ -494,6 +557,7 @@ def main(task):
         path = temp / "verified" / f"ShiftHeal-{version}.zip"
         require(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= MAX_ZIP,
                 "Check that the version matches the addon on main.")
+        gh.check_playtester(env["GITHUB_ACTOR"], int(env["GITHUB_ACTOR_ID"]))
         candidate, code = playtest(gh, commit, int(env["GITHUB_RUN_ID"]), inputs,
                                    path.read_bytes(), env["REVIEWED_DIGEST"])
         summary(f"## {candidate.playtest} is ready for testing\n\n"
@@ -503,7 +567,9 @@ def main(task):
                 f"Check the [notes]({SITE}/releases/tag/{candidate.playtest}) and "
                 f"[CurseForge listing]({LISTING}) before approving.\n\n"
                 f"SHA-256 `{candidate.checksum}`\n\n"
-                f"After testing, copy this code to [Release stable]({SITE}/actions/workflows/stable.yml).\n\n"
+                f"Original notes for CurseForge and GitHub\n\n<pre>{html.escape(candidate.notes)}</pre>\n\n"
+                f"Give this code to the owner for [Release stable]({SITE}/actions/workflows/stable.yml) "
+                "after testing.\n\n"
                 f"```text\n{code}\n```\n\nLatest is unchanged. Nothing was submitted to CurseForge.")
     else:
         candidate, file_id = stable(gh, CurseForge(env.get("CURSEFORGE_TOKEN")), commit, inputs)
@@ -518,6 +584,9 @@ if __name__ == "__main__":
     try:
         main(sys.argv[1])
     except Stop as exc:
+        summary(f"## Publication stopped\n\n{exc}\n\n"
+                "Leave the tags and files in place. Check the run log and "
+                f"[release guide]({SITE}/blob/main/docs/releases.md#if-a-run-stops) before retrying.")
         sys.exit(str(exc))
     except (OSError, HTTPException, ValueError, KeyError, TypeError, IndexError):
         sys.exit("Release check or transfer failed. Inspect the draft, tags and submission before retrying.")
