@@ -10,6 +10,7 @@ import re
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs
 
 from tools import release as ship
 
@@ -91,10 +92,18 @@ class Services:
                 return self.objects[route.split("/")[-1]]
             if route == "/actions/runs/25":
                 return self.run
-            if route.startswith("/tags?"):
-                return [{"name": key} for key in self.tags]
-            if route.startswith("/releases?"):
-                return list(self.releases.values())
+            if route.startswith(("/tags?", "/releases?")):
+                collection, query = route.split("?", 1)
+                params = parse_qs(query, strict_parsing=True)
+                page = int(params["page"][0])
+                size = int(params["per_page"][0])
+                assert page >= 1 and 1 <= size <= 100
+                rows = ([{"name": key} for key in self.tags] if collection == "/tags"
+                        else list(self.releases.values()))
+                return rows[(page - 1) * size:page * size]
+            if route.startswith("/releases/tags/"):
+                tag = route.split("/")[-1]
+                return next(r for r in self.releases.values() if not r["draft"] and r["tag_name"] == tag)
             if route == "/releases/latest":
                 return self.releases[self.latest]
             if route.startswith("/releases/assets/"):
@@ -104,6 +113,10 @@ class Services:
                 return self.releases[int(route.split("/")[-1])]
         if method == "POST" and route == "/releases":
             assert payload["draft"] and payload["make_latest"] == "false"
+            tag = payload["tag_name"]
+            ref = self.tags[tag]["object"]
+            assert ref["type"] == "tag" and self.objects[ref["sha"]]["tag"] == tag
+            assert "target_commitish" not in payload
             rid = len(self.releases) + 1
             self.releases[rid] = dict(payload, id=rid, assets=[], author=self.owner)
             return self.releases[rid]
@@ -179,6 +192,49 @@ class ReleaseTests(unittest.TestCase):
             self.create()
         self.assertEqual(len(self.remote.submissions), 1)
 
+    def test_both_reservations_are_verified_before_the_drafts(self):
+        candidate, code = self.create()
+        self.promote(code)
+        events = [(method, path) for _, method, path in self.remote.requests]
+        posts = [i for i, event in enumerate(events) if event == ("POST", ship.API + "/releases")]
+        self.assertEqual(len(posts), 2)
+        for tag, pos in zip((candidate.playtest, candidate.stable), posts):
+            obj = self.remote.tags[tag]["object"]["sha"]
+            read = ("GET", ship.API + "/git/tags/" + obj)
+            self.assertLess(events.index(read), pos)
+            self.assertEqual(self.gh.read_tag(tag), candidate.reservation(tag))
+
+    def test_failed_reservation_creates_no_draft_or_submission(self):
+        with patch.object(self.gh, "reserve", side_effect=ship.Stop("reservation failed")):
+            with self.assertRaisesRegex(ship.Stop, "reservation failed"):
+                self.create()
+        self.assertFalse(self.remote.releases)
+        _, code = self.create()
+        with patch.object(self.gh, "reserve", side_effect=ship.Stop("reservation failed")):
+            with self.assertRaisesRegex(ship.Stop, "reservation failed"):
+                self.promote(code)
+        self.assertEqual(list(self.remote.releases), [1])
+        self.assertFalse(self.remote.submissions)
+
+    def test_newest_playtest_on_second_page_governs_approval(self):
+        for index in range(99):
+            name = f"archive-{index}"
+            self.remote.tags[name] = {}
+            self.remote.releases[index + 1] = {"tag_name": name, "draft": False, "assets": []}
+        _, old = self.create()
+        newest, code = self.create()
+        self.assertEqual(newest.playtest, "v1.2.3-beta.2")
+        self.remote.requests.clear()
+        with self.assertRaisesRegex(ship.Stop, "newest"):
+            self.promote(old)
+        self.assertFalse(self.remote.submissions)
+        for name in ("tags", "releases"):
+            paths = [p for _, method, p in self.remote.requests
+                     if method == "GET" and p.startswith(f"{ship.API}/{name}?")]
+            self.assertEqual(paths, [f"{ship.API}/{name}?per_page=100&page={n}" for n in (1, 2)])
+        self.assertEqual(self.promote(code), (newest, 123456))
+        self.assertEqual(len(self.remote.submissions), 1)
+
     def test_lost_receipt_never_retries_even_after_draft_removal(self):
         _, code = self.create()
         self.remote.lose_receipt = True
@@ -242,6 +298,7 @@ class ReleaseTests(unittest.TestCase):
         for key, data, change in (
             ("notes", original, {"body": "changed"}),
             ("title", original, {"name": "changed"}),
+            ("release ID", original, {"id": 111}),
             ("asset ID", original["assets"][0], {"id": 600}),
             ("readback", self.remote.files, {500: b"changed"}),
             ("sidecar", self.remote.files, {501: b"changed"}),

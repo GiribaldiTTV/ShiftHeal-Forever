@@ -276,15 +276,20 @@ class Candidate:
             body += f"\n\nSubmitted to CurseForge for review. File ID `{receipt}`."
         return {"name": f"ShiftHeal Forever {tag}", "body": body, "prerelease": tag != self.stable}
 
+    def reservation(self, tag):
+        # The protected tag commits to the build before GitHub allocates release or asset IDs.
+        return {"tag": tag, "commit": self.commit, "candidate": asdict(self), "repository": REPO_ID,
+                "project": PROJECT, "listing": LISTING, "game_id": VERSIONS[self.game],
+                "game_type": FOREVER_TYPE}
+
     def record(self, tag, release):
+        # Bind the allocated IDs into the review code as well as the immutable build details.
         assets = release["assets"]
         ids = {a["name"]: a["id"] for a in assets}
         require(len(assets) == len(set(ids.values())) == 2 and set(ids) == {self.archive, self.sidecar}
                 and all(number(i) for i in ids.values()) and number(release["id"]),
                 "Expected the install ZIP and its checksum only.")
-        return {"tag": tag, "commit": self.commit, "candidate": asdict(self), "repository": REPO_ID,
-                "project": PROJECT, "listing": LISTING, "game_id": VERSIONS[self.game],
-                "game_type": FOREVER_TYPE, "release": release["id"], "assets": ids}
+        return {**self.reservation(tag), "release": release["id"], "assets": ids}
 
 
 def check_release(gh, candidate, record, *, draft, receipt=None):
@@ -317,9 +322,12 @@ def check_release(gh, candidate, record, *, draft, receipt=None):
 def prepare(gh, candidate, tag, archive):
     require(0 < len(archive) <= MAX_ZIP and digest(archive) == candidate.checksum,
             "The received file differs from the verified package.")
+    # Never depend on when the Releases API would create a missing tag.
+    gh.check_main(candidate.commit)
+    gh.reserve(candidate.reservation(tag))
+    gh.check_main(candidate.commit)
     release = gh.api("/releases", "POST", {
-        **candidate.description(tag), "draft": True, "tag_name": tag,
-        "target_commitish": candidate.commit, "make_latest": "false",
+        **candidate.description(tag), "draft": True, "tag_name": tag, "make_latest": "false",
     })
     rid = release["id"]
     require(number(rid) and release["draft"] is True and release["tag_name"] == tag,
@@ -328,8 +336,7 @@ def prepare(gh, candidate, tag, archive):
         gh.upload(rid, name, data)
     record = candidate.record(tag, gh.api(f"/releases/{rid}"))
     check_release(gh, candidate, record, draft=True)
-    gh.check_main(candidate.commit)
-    gh.reserve(record)
+    require(gh.read_tag(tag) == candidate.reservation(tag), "Check the reservation before continuing.")
     return record
 
 
@@ -338,7 +345,7 @@ def publish(gh, candidate, record, receipt=None):
     stable = tag == candidate.stable
     require((stable and number(receipt)) or (not stable and receipt is None),
             "Only a confirmed CurseForge submission can become Latest.")
-    require(gh.read_tag(tag) == record, "The reserved version changed.")
+    require(gh.read_tag(tag) == candidate.reservation(tag), "The reserved version changed.")
     check_release(gh, candidate, record, draft=True, receipt=receipt)
     gh.check_main(candidate.commit)
     gh.api(f"/releases/{record['release']}", "PATCH",
@@ -401,10 +408,12 @@ def confirmed_playtest(gh, commit, code):
     tag, _, fingerprint = code.partition("@")
     require(re.fullmatch(PLAYTEST, tag) and re.fullmatch("[a-f0-9]{24}", fingerprint),
             "Copy the entire review code from Create playtest.")
-    record = gh.read_tag(tag)
-    candidate = Candidate(**record["candidate"])
-    require(candidate.playtest == tag and candidate.commit == commit and review_code(record) == code,
-            "The code or revision changed. Review the exact playtest on current main.")
+    reservation = gh.read_tag(tag)
+    candidate = Candidate(**reservation["candidate"])
+    require(candidate.playtest == tag and candidate.commit == commit
+            and reservation == candidate.reservation(tag), "The playtest record or revision changed.")
+    record = candidate.record(tag, gh.api(f"/releases/tags/{tag}"))
+    require(review_code(record) == code, "The code or playtest attachments changed.")
     run = gh.api(f"/actions/runs/{candidate.run}", checks=True)
     require(run["id"] == candidate.run and run["repository"]["id"] == REPO_ID
             and run["actor"]["id"] == run["triggering_actor"]["id"] == OWNER_ID
@@ -429,12 +438,13 @@ def stable(gh, cf, commit, inputs):
     if reserved or draft:
         # Never infer that a missing response means the upload failed.
         require(reserved and draft and draft["draft"], "This version is already released or reserved.")
-        record = gh.read_tag(tag)
+        require(gh.read_tag(tag) == candidate.reservation(tag),
+                "The reservation belongs to another build.")
         require(separator and re.fullmatch("[1-9][0-9]{0,17}", recovery),
                 "Submission status unknown. Verify the file on CurseForge before GitHub-only recovery.")
         # Recovery requires a new owner confirmation of the exact file ID, independent of the draft.
         receipt = int(recovery)
-        require(record["release"] == draft["id"], "The reserved draft changed.")
+        record = candidate.record(tag, draft)
         if draft["body"] == candidate.description(tag)["body"]:
             check_release(gh, candidate, record, draft=True)
             gh.api(f"/releases/{record['release']}", "PATCH",

@@ -19,7 +19,7 @@ Keep the values in environment secrets. Never put them in a workflow input, issu
 
 ## 1. Create a playtest
 
-1. Check the [addon version on main](../src/ShiftHeal/ShiftHeal.toc) and the [reviewed package inventory](../qa/README.md). Finish other merges first. Keep `main` unchanged through promotion.
+1. Check the [addon version on main](../src/ShiftHeal/ShiftHeal.toc) and the [reviewed package inventory](../qa/reviewed-sources.json). Finish other merges first. Keep `main` unchanged through promotion.
 2. Choose **Create playtest → Run workflow**. Leave **main** selected. Choose **Beta** for general testing or **RC** for a release candidate. Select the WoW Forever version you intend to test.
 3. Write one short line for players. These public notes carry forward to stable. Confirm the addon version, such as `1.2.3`, then choose **Run workflow**.
 4. Open the successful run’s **Summary**. Try the **direct ZIP download** signed out. Check for one `ShiftHeal` folder with `ShiftHeal.toc` directly inside it. Send testers the link and full tag, such as `v1.2.3-beta.1`. Save the **review code** for approval.
@@ -32,7 +32,7 @@ GitHub numbers each test. The ZIP keeps a plain version number. A changed commit
 2. Open **Release stable → Run workflow** on **main**. Paste the review code from the newest successful playtest. Tick the approval box and choose **Run workflow** once.
 3. Check **Summary** for the CurseForge file ID and **GitHub Latest**. CurseForge may still be reviewing the file. Verify public access before approving any announcement.
 
-The code identifies the reviewed build. Only an owner dispatch can approve it. Stable reads back the tested ZIP, its checksum and the protected release record. It reserves the version with a tag before submitting. That tag may appear before the release. GitHub Latest changes only after CurseForge returns a file ID.
+The code identifies the reviewed build. Only an owner dispatch can approve it. Stable reads back the tested ZIP, its checksum and the protected release record. Both workflows reserve and verify the version tag before creating a draft. A tag may appear before the release. GitHub Latest changes only after CurseForge returns a file ID.
 
 ## If a run stops
 
