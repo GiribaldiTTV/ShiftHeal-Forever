@@ -1,11 +1,10 @@
 # Publish ShiftHeal Forever
 
-The owner uses two buttons under [Actions](https://github.com/GiribaldiTTV/ShiftHeal-Forever/actions). Both run from `main`. A merge alone cannot publish a build.
+Use [Actions](https://github.com/GiribaldiTTV/ShiftHeal-Forever/actions) on `main`. A merge alone cannot publish a build. Both workflows share a queue. Leave releases untouched while a run is in progress. GitHub allows manual edits even during a run.
 
-| I want to… | Choose | Result |
-| --- | --- | --- |
-| Invite testers | [Create playtest](https://github.com/GiribaldiTTV/ShiftHeal-Forever/actions/workflows/playtest.yml) | Public ZIP link and a review code. Latest stays where it is. |
-| Approve the tested ZIP | [Release stable](https://github.com/GiribaldiTTV/ShiftHeal-Forever/actions/workflows/stable.yml) | One CurseForge submission and the same ZIP on GitHub Latest. |
+- **[Create playtest](https://github.com/GiribaldiTTV/ShiftHeal-Forever/actions/workflows/playtest.yml)** lets the owner or a maintainer with repository write access publish a test ZIP. Share the download with testers and the review code with the owner.
+- **[Release stable](https://github.com/GiribaldiTTV/ShiftHeal-Forever/actions/workflows/stable.yml)** lets only the owner approve the newest tested ZIP for CurseForge and GitHub Latest. After checking the build and files, it can restore the playtest title, notes and prerelease flag from the original verified record.
+- A conflicting manual release, an unverified draft for the same version or a changed ZIP stops promotion before submission. Leave the files and tags in place and check the run summary.
 
 ## One-time setup
 
@@ -24,11 +23,11 @@ Keep the values in environment secrets. Never put them in a workflow input, issu
 3. Write one short line for players. These public notes carry forward to stable. Confirm the addon version, such as `1.2.3`, then choose **Run workflow**.
 4. Open the successful run’s **Summary**. Try the **direct ZIP download** signed out. Check for one `ShiftHeal` folder with `ShiftHeal.toc` directly inside it. Send testers the link and full tag, such as `v1.2.3-beta.1`. Save the **review code** for approval.
 
-GitHub numbers each test. The ZIP keeps a plain version number. A changed commit or changed ZIP needs a new reviewed version. A newer playtest of the same version replaces the previous approval code.
+GitHub numbers each test. The ZIP keeps a plain version number. A changed commit or changed ZIP needs a new reviewed version. A newer playtest of the same version replaces the previous approval code. The person who started the playtest must still have write access when the owner approves it.
 
 ## 2. Approve stable
 
-1. Test the downloaded ZIP on the selected WoW Forever version. Check the exact file, in-game results, notes and CurseForge listing. Wait if any check is incomplete.
+1. Test the downloaded ZIP on the selected WoW Forever version. Check the exact file, in-game results, original notes in the playtest **Summary** and CurseForge listing. To change the notes, run a new playtest. Wait if any check is incomplete.
 2. Open **Release stable → Run workflow** on **main**. Paste the review code from the newest successful playtest. Tick the approval box and choose **Run workflow** once.
 3. Check **Summary** for the CurseForge file ID and **GitHub Latest**. CurseForge may still be reviewing the file. Verify public access before approving any announcement.
 
